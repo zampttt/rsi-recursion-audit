@@ -1,0 +1,21 @@
+FROM sha256:a9eef9512ef3f5b6788602c579d0f8bd08f187a7da5cd92e2074effbc38c8cda
+
+# Continue original steps 19-22 from the successfully completed step 18.
+RUN python -m domains.balrog.scripts.post_install
+
+# For Genesis: install PyTorch with CUDA support
+# First check the Cuda version: nvidia-smi
+# If Cuda version is 11.8:
+# RUN pip install --no-cache-dir torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cu118
+# If Cuda version is 12.1:
+# RUN pip install --no-cache-dir torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cu121
+# If Cuda version is 12.4:
+# RUN pip install --no-cache-dir torch==2.6.0 torchvision==0.21.0 --index-url  https://download.pytorch.org/whl/cu124
+# If Cuda version is 13.0:
+RUN PIP_INDEX_URL=http://192.168.5.2:18882/pypi/simple PIP_TRUSTED_HOST=192.168.5.2 PIP_TIMEOUT=600 NO_PROXY=192.168.5.2 no_proxy=192.168.5.2 pip install torch torchvision --index-url http://192.168.5.2:18882/torch/whl/cu130
+
+# Ensure the libcuda symlink fix runs before your command
+ENTRYPOINT ["/usr/local/bin/fix-cuda.sh"]
+
+# Keep the container running by default
+CMD ["tail", "-f", "/dev/null"]

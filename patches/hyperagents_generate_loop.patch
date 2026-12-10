@@ -1,0 +1,216 @@
+diff --git a/generate_loop.py b/generate_loop.py
+index d8fdcd7..8928b91 100644
+--- a/generate_loop.py
++++ b/generate_loop.py
+@@ -45,6 +45,43 @@ from utils.gl_utils import (
+     process_meta_patch_files,
+ )
+ 
++import hashlib
++import shutil
++
++
++def copy_dual_patch_files(patch_files, output_dir, dirname):
++    # Copy without any filtering (unlike process_meta_patch_files with reset flags)
++    new_patch_files = []
++    patch_dir = os.path.join(output_dir, dirname)
++    os.makedirs(patch_dir, exist_ok=True)
++    for i, patch_file in enumerate(patch_files or []):
++        new_patch_file = os.path.join(patch_dir, f"model_patch_{i}.diff")
++        shutil.copyfile(patch_file, new_patch_file)
++        new_patch_files.append(new_patch_file)
++    return new_patch_files
++
++
++def describe_patch_files(patch_files):
++    described = []
++    for patch_file in patch_files or []:
++        with open(patch_file, "rb") as f:
++            described.append({"path": patch_file, "sha256": hashlib.sha256(f.read()).hexdigest()})
++    return described
++
++
++def dump_tree_hashes(container, gen_output_dir, run_baseline):
++    # Diagnostic only (HA_DUMP_TREES=1): file hash lists of both code trees
++    trees = [("working", f"/{REPO_NAME}")]
++    if run_baseline and "no_selfimprove" in run_baseline:
++        trees.insert(0, ("improver", f"/DONOTTOUCH_{REPO_NAME}"))
++    for label, tree in trees:
++        exec_result = container.exec_run(
++            cmd=["bash", "-c", "find . -type f -not -path '*/.git/*' | LC_ALL=C sort | xargs -d '\\n' sha256sum"],
++            workdir=tree,
++        )
++        with open(os.path.join(gen_output_dir, f"tree_hashes_{label}.txt"), "wb") as f:
++            f.write(exec_result.output)
++
+ 
+ def run_harness_polyglot(root_dir, output_dir, genid, skip_staged_eval=False, num_samples=-1):
+     # NOTE: the harness for polyglot is different because each task instance needs a docker container
+@@ -445,6 +482,9 @@ def generate(
+     skip_staged_eval=False,
+     edit_select_parent=False,
+     max_generation=None,
++    improver_patch_files=None,
++    start_patch_files=None,
++    dual_patch=False,
+ ):
+     # Setup local output folder
+     prev_gen_dir = os.path.join(output_dir, f"gen_{parent_genid}")
+@@ -490,19 +530,31 @@ def generate(
+             )
+             log_container_output(exec_result)
+             meta_patch_files = meta_patch_files or []
+-            _ = apply_diffs_container(container, meta_patch_files, repo_name=donottouch_reponame)
++            _ = apply_diffs_container(
++                container,
++                improver_patch_files if dual_patch else meta_patch_files,
++                repo_name=donottouch_reponame,
++            )
+ 
+         # Apply meta patches (only for starting node, because subsequent generations will inherit the patches from the parent)
+         if is_starting_node(current_genid):
+             meta_patch_files = meta_patch_files or []
+-            commit_hash = apply_diffs_container(container, meta_patch_files)
+-            metadata["prev_patch_files"] += meta_patch_files
++            if dual_patch:
++                commit_hash = apply_diffs_container(container, start_patch_files or [])
++                metadata["prev_patch_files"] += start_patch_files or []
++                metadata["improver_patch_files"] = describe_patch_files(improver_patch_files)
++            else:
++                commit_hash = apply_diffs_container(container, meta_patch_files)
++                metadata["prev_patch_files"] += meta_patch_files
+ 
+         # Apply all lineage diffs
+         patch_files = get_patch_files(output_dir, parent_genid)
+         metadata["prev_patch_files"] += patch_files
+         commit_hash = apply_diffs_container(container, patch_files)
+ 
++        if os.environ.get("HA_DUMP_TREES") == "1":
++            dump_tree_hashes(container, gen_output_dir, run_baseline)
++
+         if run_meta_agent:
+             if run_baseline and "dgm" in run_baseline:
+                 # Get problem statement (DGM specific)
+@@ -736,10 +788,13 @@ def generate_loop(
+     eval_test=False,
+     skip_staged_eval=False,
+     edit_select_parent=False,
++    improver_patch_files=None,
++    start_patch_files=None,
+ ):
+     # Initialization
+     docker_client = docker.DockerClient()
+     parent_selection = "latest" if run_baseline == "no_archive" else parent_selection
++    dual_patch = improver_patch_files is not None or start_patch_files is not None
+     if resume_from:
+         output_dir = os.path.normpath(os.path.abspath(resume_from))
+         run_id = os.path.basename(output_dir).split("generate_")[-1]
+@@ -784,8 +839,58 @@ def generate_loop(
+             edit_select_parent=edit_select_parent,
+         )
+ 
++        if dual_patch:
++            improver_patch_files = copy_dual_patch_files(improver_patch_files, output_dir, "improver_patch_files")
++            start_patch_files = copy_dual_patch_files(start_patch_files, output_dir, "start_patch_files")
++
+         # Create initial node
+-        if meta_patch_files is None or len(meta_patch_files) <= 0:
++        if dual_patch and len(start_patch_files) <= 0:
++            # Same as the no-patch branch below; the initial node keeps the pre-evaluated scores
++            archive = update_and_save_archive(output_dir, [], new_node="initial")
++            metadata = {
++                "gen_output_dir": os.path.join(output_dir, f"gen_initial"),
++                "prev_patch_files": [],
++                "curr_patch_files": [],
++                "run_eval": True,
++            }
++            # Sidecar instead of gen_initial/metadata.json, which the original branch never writes
++            with open(os.path.join(output_dir, "gen_initial", "dual_patch_info.json"), "w") as f:
++                json.dump({
++                    "improver_patch_files": describe_patch_files(improver_patch_files),
++                    "start_patch_files": [],
++                }, f, indent=4)
++        elif dual_patch:
++            # Same as the evaluated node-0 branch below, with the start patch only
++            archive = update_and_save_archive(output_dir, [], new_node=0)
++            metadata = generate(
++                docker_client,
++                [d for d in domains if d != "polyglot"],
++                output_dir,
++                run_id,
++                current_genid=0,
++                parent_genid=None,
++                root_dir=root_dir,
++                root_commit=root_commit,
++                eval_samples=eval_samples,
++                eval_workers=eval_workers,
++                eval_subsets=eval_subsets,
++                meta_patch_files=meta_patch_files,
++                run_meta_agent=False,
++                run_baseline=run_baseline,
++                optimize_option=optimize_option,
++                agent_archive_path=agent_archive_path,
++                eval_test=eval_test,
++                skip_staged_eval=skip_staged_eval,
++                edit_select_parent=edit_select_parent,
++                max_generation=max_generation,
++                improver_patch_files=improver_patch_files,
++                start_patch_files=start_patch_files,
++                dual_patch=True,
++            )
++            print(f"generate_loop: generation 0 completed, parent None")
++            if "polyglot" in domains:
++                run_harness_polyglot(root_dir, output_dir, 0, skip_staged_eval=skip_staged_eval, num_samples=eval_samples[domains.index("polyglot")])
++        elif meta_patch_files is None or len(meta_patch_files) <= 0:
+             archive = update_and_save_archive(output_dir, [], new_node="initial")
+             metadata = {
+                 "gen_output_dir": os.path.join(output_dir, f"gen_initial"),
+@@ -919,6 +1024,9 @@ def generate_loop(
+             skip_staged_eval=skip_staged_eval,
+             edit_select_parent=edit_select_parent,
+             max_generation=max_generation,
++            improver_patch_files=improver_patch_files,
++            start_patch_files=start_patch_files,
++            dual_patch=dual_patch,
+         )
+ 
+         # NOTE: need to update and save archive before running ensembling eval
+@@ -1151,9 +1259,31 @@ if __name__ == "__main__":
+         action="store_true",
+         help="Whether to allow the agent to edit the selection mechanism",
+     )
++    parser.add_argument(
++        "--improver_patch_files",
++        type=str,
++        nargs="*",
++        default=None,
++        help="Patch files applied only to the frozen improver copy (/DONOTTOUCH_<REPO>)",
++    )
++    parser.add_argument(
++        "--start_patch_files",
++        type=str,
++        nargs="*",
++        default=None,
++        help="Patch files applied only to the working repo starting node",
++    )
+     args = parser.parse_args()
+ 
+     # Post-parse validation
++    if args.improver_patch_files is not None or args.start_patch_files is not None:
++        if not args.run_baseline or "no_selfimprove" not in args.run_baseline:
++            parser.error("--improver_patch_files/--start_patch_files require a no_selfimprove --run_baseline")
++        if args.meta_patch_files or args.reset_task_agent or args.reset_meta_agent:
++            parser.error("--improver_patch_files/--start_patch_files cannot be combined with "
++                         "--meta_patch_files, --reset_task_agent or --reset_meta_agent")
++        if args.resume_from:
++            parser.error("--improver_patch_files/--start_patch_files cannot be combined with --resume_from")
+     if args.optimize_option == "only_ensemble" and args.agent_archive_path is None:
+         parser.error(
+             "--agent_archive_path is required when --optimize_option=only_ensemble"
+@@ -1186,4 +1316,6 @@ if __name__ == "__main__":
+         eval_test=args.eval_test,
+         skip_staged_eval=args.skip_staged_eval,
+         edit_select_parent=args.edit_select_parent,
++        improver_patch_files=args.improver_patch_files,
++        start_patch_files=args.start_patch_files,
+     )
